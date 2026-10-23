@@ -461,3 +461,20 @@ test('custom QSPI startup preserves command bytes, empty payloads, delays and bo
   assert.doesNotMatch(renderTargetCmake(preset, '/build'), /GEA_CUSTOM_QSPI_PANEL_CONFIG/)
   assert.doesNotMatch(renderQspiPanelHeader(preset), /#define GEA_QSPI_PANEL/)
 })
+
+test('a board without an audio chip tells the base target so', () => {
+  // The base target used to compile the ES8311 binding and the audio runtime
+  // for every app that imports audio, whichever board it was built for. A
+  // composed board with no codec has nowhere for that to play, so target.cmake
+  // says whether the board has one; the base target then takes its no-audio
+  // stub for the sources while the app keeps its audio capability (the
+  // scheduling policy an audio app asks for does not depend on the codec).
+  const catalog = loadChipCatalogFromDir(fixtureDir)
+  const withCodec = normalizeCustomTarget(JSON.parse(readFileSync(path.join(fixtureDir, 'manual-amoled.json'), 'utf8')), catalog)
+  assert.match(renderTargetCmake(withCodec, '/out'), /set\(GEA_CUSTOM_TARGET_HAS_AUDIO 1\)/)
+  const bare = normalizeCustomTarget(JSON.parse(readFileSync(path.join(fixtureDir, 'bare-module.json'), 'utf8')), catalog)
+  assert.match(renderTargetCmake(bare, '/out'), /set\(GEA_CUSTOM_TARGET_HAS_AUDIO 0\)/)
+  const rgb = normalizeCustomTarget(JSON.parse(readFileSync(path.join(fixtureDir, 'rgb-panel-board.json'), 'utf8')), catalog)
+  assert.match(renderTargetCmake(rgb, '/out'), /set\(GEA_CUSTOM_TARGET_HAS_AUDIO 0\)/)
+
+})
