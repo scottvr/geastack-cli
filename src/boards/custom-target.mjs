@@ -742,6 +742,7 @@ set(GEA_CUSTOM_TARGET_HAS_TOUCH ${touch ? 1 : 0})
 set(GEA_CUSTOM_TARGET_DISPLAY_INTERFACE "${display ? display.interface : ''}")
 set(GEA_CUSTOM_TARGET_TOUCH_DRIVER "${touch ? touch.driver : ''}")
 set(GEA_CUSTOM_TARGET_HAS_EXPANDER ${expander ? 1 : 0})
+set(GEA_CUSTOM_TARGET_HAS_AUDIO ${target.chips.audio ? 1 : 0})
 set(GEA_CUSTOM_TARGET_HAS_MICROSD ${target.storage.microSD ? 1 : 0})
 set(GEA_CUSTOM_TARGET_MICROSD_INTERFACE "${target.storage.microSD ? target.storage.microSD.interface : ''}")
 set(GEA_CUSTOM_TARGET_DISPLAY_SOURCES
