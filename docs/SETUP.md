@@ -400,7 +400,23 @@ and optional `expander.shutdown` / `expander.mute` lines (high = off). The
 amplifier's binding is compiled only into apps that use audio.
 
 `storage.microSD` is `sdmmc-1bit` (`clk`/`cmd`/`data0`) or `spi` (`sck`/`mosi`/
-`miso`, and `cs` unless the slot ties chip select active).
+`miso`, and `cs` unless the slot ties chip select active). An SPI slot whose
+chip select is on the I/O expander names that line in
+`expander.outputs.cardSelect` instead of `pins.cs`; the line is held low while
+the card is mounted. `spiHost` is `spi2` (the default) or `spi3`, and
+`maxFreqKhz` caps the clock (400 to 20000, default 20000):
+
+```json
+"chips": { "expander": { "driver": "ch422g", "interface": "i2c",
+  "initialOutputs": 30, "outputs": { "cardSelect": 4 } } },
+"storage": { "microSD": { "interface": "spi", "spiHost": "spi2",
+  "pins": { "mosi": 11, "miso": 13, "sck": 12 } } }
+```
+
+A card may share a QSPI display's host only on the display's own lines
+(`mosi` = `data0`, `miso` = `data1`, `sck` = `pclk`) and with a GPIO `cs`. A
+card that is permanently selected, by wiring or through the expander, needs a
+host of its own.
 
 When a board multiplexes two peripherals onto the same GPIOs through a
 hardware switch the firmware does not drive, `pinSharing` lists the roles that

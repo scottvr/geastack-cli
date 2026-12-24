@@ -681,3 +681,77 @@ test('the Waveshare ESP32-P4 knob drives its plain-ESP32 radio through esp-extco
   assert.match(cmake, /set\(GEA_CUSTOM_TARGET_HAS_EXTCONN_WIRELESS 1\)/)
   assert.match(cmake, /chip_bindings\/rtc\/pcf85063\.cpp/)
 })
+
+const spiCard = (extra = {}, pins = {}) => ({ microSD: { interface: 'spi', ...extra, pins: { mosi: 11, miso: 13, sck: 12, ...pins } } })
+const fixtureDefinition = (name) => JSON.parse(readFileSync(path.join(fixtureDir, name), 'utf8'))
+const withCardSelect = (definition, cardSelect) => ({
+  ...definition,
+  chips: { ...definition.chips, expander: { ...definition.chips.expander, outputs: { ...definition.chips.expander.outputs, cardSelect } } }
+})
+
+test('an SPI microSD slot takes a hard-wired, a GPIO or an expander chip select', () => {
+  const catalog = loadChipCatalogFromDir(fixtureDir)
+  const board = fixtureDefinition('rgb-panel-board.json')
+  const compose = (definition) => {
+    const target = normalizeCustomTarget(definition, catalog)
+    return { target, header: renderBoardHeader(target) }
+  }
+
+  // Hard-wired: no chip select anywhere is a valid board, not an error.
+  const wired = compose({ ...board, storage: spiCard() })
+  assert.equal(wired.target.storage.microSD.pins.cs, -1)
+  assert.match(wired.header, /#define GEA_BOARD_MICROSD_SPI 1/)
+  assert.match(wired.header, /storageSpi\{ \.sck = GPIO_NUM_12, \.mosi = GPIO_NUM_11, \.miso = GPIO_NUM_13, \.cs = GPIO_NUM_NC, \.expanderSelect = -1, \.spiHost = 2, \.maxFreqKhz = 20000 \}/)
+
+  const gpio = compose({ ...board, storage: spiCard({ spiHost: 'spi3', maxFreqKhz: 10000 }, { cs: 6 }) })
+  assert.match(gpio.header, /\.cs = GPIO_NUM_6, \.expanderSelect = -1, \.spiHost = 3, \.maxFreqKhz = 10000 \}/)
+
+  const expander = compose({ ...withCardSelect(board, 4), storage: spiCard() })
+  assert.equal(expander.target.chips.expander.outputs.cardSelect, 4)
+  assert.match(expander.header, /\.cs = GPIO_NUM_NC, \.expanderSelect = 4, \.spiHost = 2, \.maxFreqKhz = 20000 \}/)
+})
+
+test('the CrowPanel Advance slots keep their hard-wired chip select', () => {
+  const crowpanel = fixtureDefinition('crowpanel-advance-7.json')
+  assert.equal(crowpanel.storage.microSD.pins.cs, undefined)
+  const fixtureCatalog = loadChipCatalogFromDir(fixtureDir)
+  const repo = path.join(path.dirname(fileURLToPath(import.meta.url)), '../..')
+  const shipped = JSON.parse(readFileSync(path.join(repo, 'targets/targets/esp32-s3/elecrow/crowpanel-advance-5.0.json'), 'utf8'))
+  const shippedCatalog = loadChipCatalogFromDir(path.join(repo, 'core/packages/chips'))
+  for (const [definition, catalog] of [[crowpanel, fixtureCatalog], [shipped, shippedCatalog]]) {
+    const header = renderBoardHeader(normalizeCustomTarget(definition, catalog))
+    assert.match(header, /storageSpi\{ \.sck = GPIO_NUM_5, \.mosi = GPIO_NUM_6, \.miso = GPIO_NUM_4, \.cs = GPIO_NUM_NC, \.expanderSelect = -1, \.spiHost = 2, \.maxFreqKhz = 20000 \}/)
+  }
+})
+
+test('an SPI microSD slot refuses contradictory selects and unsupported bus settings', () => {
+  const catalog = loadChipCatalogFromDir(fixtureDir)
+  const board = fixtureDefinition('rgb-panel-board.json')
+  const rejects = (definition, message) => assert.throws(() => normalizeCustomTarget(definition, catalog), message)
+  rejects({ ...withCardSelect(board, 4), storage: spiCard({}, { cs: 6 }) }, /both name the card's chip select/)
+  rejects(withCardSelect(board, 4), /cardSelect needs a storage\.microSD with interface 'spi'/)
+  rejects({ ...withCardSelect(board, 2), storage: spiCard() }, /Expander line 2 is assigned to both chips\.expander\.outputs\.backlight/)
+  rejects({ ...board, storage: spiCard({ spiHost: 'spi1' }) }, /spiHost must be 'spi2' or 'spi3'/)
+  rejects({ ...board, storage: spiCard({ maxFreqKhz: 40000 }) }, /storage\.microSD\.maxFreqKhz/)
+})
+
+test('an SPI microSD slot shares a QSPI display host only as a second device on its bus', () => {
+  const catalog = loadChipCatalogFromDir(fixtureDir)
+  const amoled = fixtureDefinition('manual-amoled.json')
+  const { data0, data1, pclk } = amoled.chips.display.pins
+  const spiHost = amoled.chips.display.spiHost ?? 'spi2'
+  const otherHost = spiHost === 'spi2' ? 'spi3' : 'spi2'
+  const bus = { mosi: data0, miso: data1, sck: pclk }
+  const compose = (storage, definition = amoled) => normalizeCustomTarget({ ...definition, storage }, catalog)
+
+  assert.equal(compose(spiCard({ spiHost }, { ...bus, cs: 47 })).storage.microSD.pins.sck, pclk)
+  assert.throws(() => compose(spiCard({ spiHost }, bus)), /permanently selected/)
+  assert.throws(() => compose(spiCard({ spiHost }, { ...bus, sck: 45, cs: 47 })), /pins\.sck must be chips\.display\.pins\.pclk/)
+  // An expander-held select is as permanent as a hard-wired one.
+  const expander = { driver: 'ch422g', interface: 'i2c', outputs: { cardSelect: 4 } }
+  assert.throws(() => compose(spiCard({ spiHost }, bus), { ...amoled, chips: { ...amoled.chips, expander } }), /permanently selected/)
+  // On its own host it may be, but it cannot borrow the display's pins there.
+  const displayOnly = { ...amoled, chips: { display: amoled.chips.display } }
+  assert.equal(compose(spiCard({ spiHost: otherHost }, { mosi: 45, miso: 46, sck: 47 }), displayOnly).storage.microSD.pins.cs, -1)
+  assert.throws(() => compose(spiCard({ spiHost: otherHost }, bus)), /assigned to both display/)
+})

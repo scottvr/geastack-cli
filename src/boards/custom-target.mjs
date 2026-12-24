@@ -227,6 +227,42 @@ export function normalizeCustomTarget(raw, catalog) {
     mute: expanderPin(audioExpanderLines.mute, 'chips.audio.expander.mute')
   }
 
+  // An SPI card slot: which host it is on, how fast it may run, and where its
+  // chip select goes. That is a GPIO (pins.cs), an expander line
+  // (expander.outputs.cardSelect), or neither when the board ties it active.
+  const sdSpi = microSD !== null && String(microSD.interface).toLowerCase() === 'spi'
+  const cardSelect = expanderOutputs ? expanderPin(expanderOutputs.cardSelect, 'chips.expander.outputs.cardSelect') : -1
+  if (cardSelect >= 0) {
+    if (!sdSpi) throw new Error("chips.expander.outputs.cardSelect needs a storage.microSD with interface 'spi'.")
+    if (!absent(storagePins.cs)) throw new Error('storage.microSD.pins.cs and chips.expander.outputs.cardSelect both name the card\'s chip select; keep one.')
+    for (const [label, line] of [
+      ...Object.entries(expanderOutputs).filter(([name]) => name !== 'cardSelect').map(([name, value]) => [`chips.expander.outputs.${name}`, value]),
+      ...Object.entries(audioExpander).map(([name, value]) => [`chips.audio.expander.${name}`, value]),
+      ['camera.reset.expander', definition.camera?.reset?.expander]
+    ]) {
+      if (line === cardSelect) throw new Error(`Expander line ${cardSelect} is assigned to both ${label} and chips.expander.outputs.cardSelect.`)
+    }
+  }
+  const sdSpiBus = sdSpi ? {
+    spiHost: String(microSD.spiHost ?? 'spi2').toLowerCase(),
+    // 20 MHz is the fastest the SDSPI driver supports.
+    maxFreqKhz: integer(microSD.maxFreqKhz ?? 20000, 'storage.microSD.maxFreqKhz', { min: 400, max: 20000 })
+  } : null
+  if (sdSpi && !['spi2', 'spi3'].includes(sdSpiBus.spiHost)) throw new Error("storage.microSD.spiHost must be 'spi2' or 'spi3'.")
+  // A QSPI panel and the card can share a host only as two devices on one bus:
+  // the same lines, and a chip select the driver toggles per transfer. A card
+  // that is always selected would answer the panel's traffic.
+  if (sdSpi && displayInterface === 'qspi' && sdSpiBus.spiHost === spiHost) {
+    if (absent(storagePins.cs) || storagePins.cs < 0) {
+      throw new Error(`storage.microSD shares ${spiHost} with the display but is permanently selected; give it a GPIO storage.microSD.pins.cs or the other spiHost.`)
+    }
+    for (const [sdPin, displayPin] of [['mosi', 'data0'], ['miso', 'data1'], ['sck', 'pclk']]) {
+      if (storagePins[sdPin] !== displayPins[displayPin]) {
+        throw new Error(`storage.microSD shares ${spiHost} with the display, so storage.microSD.pins.${sdPin} must be chips.display.pins.${displayPin}; otherwise use the other spiHost.`)
+      }
+    }
+  }
+
   // Flash size and the partition table are board geometry, not app policy: a
   // module with 16MB of flash cannot borrow its base's 32MB layout, and every
   // app built for it would otherwise inherit a table that does not fit. Both
@@ -641,7 +677,8 @@ export function normalizeCustomTarget(raw, catalog) {
           powerAmplifier: expanderPin(expanderOutputs.powerAmplifier, 'chips.expander.outputs.powerAmplifier'),
           backlight: expanderPin(expanderOutputs.backlight, 'chips.expander.outputs.backlight'),
           touchReset: expanderPin(expanderOutputs.touchReset, 'chips.expander.outputs.touchReset'),
-          displayReset: expanderPin(expanderOutputs.displayReset, 'chips.expander.outputs.displayReset')
+          displayReset: expanderPin(expanderOutputs.displayReset, 'chips.expander.outputs.displayReset'),
+          ...(cardSelect >= 0 ? { cardSelect } : {})
         }
       },
       power: power === null ? null : {
@@ -730,7 +767,8 @@ export function normalizeCustomTarget(raw, catalog) {
           mosi: pin(storagePins.mosi, 'storage.microSD.pins.mosi'),
           miso: pin(storagePins.miso, 'storage.microSD.pins.miso'),
           cs: pin(storagePins.cs, 'storage.microSD.pins.cs', { optional: true })
-        }
+        },
+        ...sdSpiBus
       } : {
         interface: exact(microSD.interface, 'sdmmc-1bit', 'storage.microSD.interface'),
         pins: {
@@ -841,9 +879,12 @@ function validatePinAssignments(target) {
       ['microSD DATA0', sd.pins.data0],
       ['microSD power', sd.pins.power ?? -1],
       ...(sd.interface === 'spi' ? [
-        ['microSD SCK', sd.pins.sck],
-        ['microSD MOSI', sd.pins.mosi],
-        ['microSD MISO', sd.pins.miso],
+        // On the panel's own host the bus lines are the panel's (checked above).
+        ...(display?.interface === 'qspi' && display.spiHost === sd.spiHost ? [] : [
+          ['microSD SCK', sd.pins.sck],
+          ['microSD MOSI', sd.pins.mosi],
+          ['microSD MISO', sd.pins.miso]
+        ]),
         ['microSD CS', sd.pins.cs]
       ] : [])
     ] : []),
@@ -950,9 +991,11 @@ struct DsiPanelCommand { unsigned char command; unsigned char data[64]; int leng
 
 inline constexpr I2cBusConfig i2c{ .sda = ${gpio(i2c.sda)}, .scl = ${gpio(i2c.scl)} };
 inline constexpr SdMmcConfig storage{ .clk = ${gpio(sdPins.clk)}, .cmd = ${gpio(sdPins.cmd)}, .data0 = ${gpio(sdPins.data0)}, .power = ${gpio(sdPins.power ?? -1)}, .powerActiveLevel = ${sdPins.powerActiveLevel === 0 ? 0 : 1} };${target.storage.microSD?.interface === 'spi' ? `
-// The card slot is wired for SPI; cs is GPIO_NUM_NC when chip select is hard-wired.
-struct SdSpiConfig { gpio_num_t sck; gpio_num_t mosi; gpio_num_t miso; gpio_num_t cs; };
-inline constexpr SdSpiConfig storageSpi{ .sck = ${gpio(sdPins.sck)}, .mosi = ${gpio(sdPins.mosi)}, .miso = ${gpio(sdPins.miso)}, .cs = ${gpio(sdPins.cs)} };` : ''}
+// The card slot is wired for SPI; cs is GPIO_NUM_NC when chip select is hard-wired
+// or on the I/O expander, whose line expanderSelect then names (-1 when hard-wired).
+// spiHost is the SPI peripheral's number, 2 or 3.
+struct SdSpiConfig { gpio_num_t sck; gpio_num_t mosi; gpio_num_t miso; gpio_num_t cs; int expanderSelect; int spiHost; int maxFreqKhz; };
+inline constexpr SdSpiConfig storageSpi{ .sck = ${gpio(sdPins.sck)}, .mosi = ${gpio(sdPins.mosi)}, .miso = ${gpio(sdPins.miso)}, .cs = ${gpio(sdPins.cs)}, .expanderSelect = ${expander?.outputs.cardSelect ?? -1}, .spiHost = ${target.storage.microSD.spiHost === 'spi3' ? 3 : 2}, .maxFreqKhz = ${target.storage.microSD.maxFreqKhz} };` : ''}
 inline constexpr LauncherButtonConfig launcherButton{ .pin = ${gpio(launcher.pin)}, .activeLevel = ${launcher.activeLevel} };
 ${rgb ? `inline constexpr RgbPanelDisplayConfig display{
   .de = ${gpio(rgb.pins.de)}, .hsync = ${gpio(rgb.pins.hsync)}, .vsync = ${gpio(rgb.pins.vsync)}, .pclk = ${gpio(rgb.pins.pclk)},
